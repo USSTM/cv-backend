@@ -48,7 +48,7 @@ func TestValidateAndProcess_RejectsOversizedFile(t *testing.T) {
 	header := &multipart.FileHeader{Size: 11 * 1024 * 1024} // size too big
 	_, err := cvimage.ValidateAndProcess(bytes.NewReader(data), header)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "file size")
+	assert.Equal(t, "This image is 11.0 MB. The maximum is 10 MB.", err.Error())
 }
 
 func TestValidateAndProcess_RejectsTooLargeDimensions(t *testing.T) {
