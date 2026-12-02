@@ -32,8 +32,12 @@ api.inventory.usstm.ca {
 		>X-Content-Type-Options "nosniff"
 		>X-Frame-Options "DENY"
 	}
+	# Must stay above the app's image limit (internal/image/processor.go,
+	# 10 MiB) plus multipart overhead. A request Caddy rejects here never
+	# reaches the app, so it has no CORS headers and the browser reports
+	# it as a network error instead of a readable size message.
 	request_body {
-		max_size 1MB
+		max_size 11MiB
 	}
 
 	reverse_proxy app:8080 {

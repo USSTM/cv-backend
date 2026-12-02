@@ -31,7 +31,7 @@ type ProcessedImage struct {
 // generates a 300x300 center-cropped thumbnail from jpeg/png.
 func ValidateAndProcess(file io.Reader, header *multipart.FileHeader) (*ProcessedImage, error) {
 	if header.Size > MaxFileSize {
-		return nil, fmt.Errorf("file size %d exceeds maximum %d bytes", header.Size, MaxFileSize)
+		return nil, fmt.Errorf("This image is %.1f MB. The maximum is %d MB.", float64(header.Size)/(1024*1024), MaxFileSize/(1024*1024))
 	}
 
 	data, err := io.ReadAll(file)
