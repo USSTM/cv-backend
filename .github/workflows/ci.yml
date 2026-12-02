@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      # -short skips the testcontainers integration tests.
+      - run: go test -short ./...
+      - run: bash -n deployment/release.sh deployment/release-changes.sh
+      - run: bash deployment/release-test.sh
+      - name: Validate production Compose file
+        run: |
+          printf 'POSTGRES_PASSWORD=ci\nJWT_SIGNING_KEY=ci\n' > .env
+          docker network create usstm-edge
+          docker compose -f docker-compose.prod.yml config --quiet
+
+  release-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.filter.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" != push ]] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            echo 'result=deploy' >> "$GITHUB_OUTPUT"
+          else
+            result="$(git diff --no-renames --name-only "$BEFORE" "$COMMIT" | bash deployment/release-changes.sh)"
+            echo "result=$result" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-image:
+    needs: [verify, release-changes]
+    if: needs.release-changes.outputs.result == 'deploy'
+    # The production host is ARM64.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: ghcr.io/usstm/cv-backend:${{ github.sha }}
+
+  deploy:
+    needs: [verify, release-changes, build-image]
+    if: github.event_name == 'push' && needs.release-changes.outputs.result == 'deploy' && vars.PRODUCTION_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: cv-backend-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require deployment configuration
+        env:
+          ROLE_ARN: ${{ vars.CV_BACKEND_DEPLOY_ROLE_ARN }}
+          INSTANCE_ID: ${{ vars.CV_BACKEND_INSTANCE_ID }}
+          DOCUMENT_NAME: ${{ vars.CV_BACKEND_SSM_DOCUMENT }}
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          for field in ROLE_ARN INSTANCE_ID DOCUMENT_NAME WEBHOOK; do
+            if [[ -z "${!field}" ]]; then
+              echo "::error::$field is required before production deployment"
+              exit 1
+            fi
+          done
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.CV_BACKEND_DEPLOY_ROLE_ARN }}
+          aws-region: ca-central-1
+      - name: Deploy verified image through Systems Manager
+        env:
+          INSTANCE_ID: ${{ vars.CV_BACKEND_INSTANCE_ID }}
+          DOCUMENT_NAME: ${{ vars.CV_BACKEND_SSM_DOCUMENT }}
+          DIGEST: ${{ needs.build-image.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo '::error::Invalid image digest'; exit 1; }
+          jq -n --arg commit "$GITHUB_SHA" --arg run "$GITHUB_RUN_NUMBER" --arg digest "$DIGEST" \
+            '{Commit:[$commit], RunNumber:[$run], ImageDigest:[$digest]}' > ssm-parameters.json
+          command_id=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
+            --document-name "$DOCUMENT_NAME" --parameters file://ssm-parameters.json \
+            --query 'Command.CommandId' --output text)
+          errors=0
+          for attempt in {1..180}; do
+            if ! status=$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" --query Status --output text 2>/dev/null); then
+              errors=$((errors + 1))
+              if (( errors > 6 )); then
+                echo '::error::Unable to read the deployment command status'
+                exit 1
+              fi
+              sleep 10
+              continue
+            fi
+            errors=0
+            case "$status" in
+              Success)
+                aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" --query StandardOutputContent --output text
+                exit 0 ;;
+              Failed|Cancelled|TimedOut|Cancelling)
+                aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" --query '{Status:Status,Error:StandardErrorContent}' --output json
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo '::error::Timed out waiting for the deployment command'
+          exit 1
+
+  notify:
+    needs: [verify, release-changes, build-image, deploy]
+    if: always() && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify maintainers
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          if [[ -z "$WEBHOOK" ]]; then
+            echo '::warning::Discord webhook is not configured'
+            exit 0
+          fi
+          payload=$(jq -n --argjson jobs "$JOB_RESULTS" \
+            --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg sha "$GITHUB_SHA" '
+            if any($jobs[]; .result == "failure") then
+              {title: "Campus Vault backend · Failed", color: 15158332}
+            elif any($jobs[]; .result == "cancelled") then
+              {title: "Campus Vault backend · Cancelled", color: 16753920}
+            elif $jobs.deploy.result == "success" then
+              {title: "Campus Vault backend · Deployment succeeded", color: 3066993}
+            else
+              {title: "Campus Vault backend · Checks passed; deployment skipped", color: 3066993}
+            end | . + {
+              url: $url,
+              description: ("Commit `" + $sha[0:7] + "`"),
+              fields: ($jobs | to_entries | map({name: .key, value: .value.result, inline: true}))
+            } | {embeds: [.], allowed_mentions: {parse: []}}')
+          if ! curl --fail --silent --show-error -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK" >/dev/null; then
+            echo '::warning::Discord notification failed'
+          fi

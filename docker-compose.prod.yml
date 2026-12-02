@@ -30,6 +30,10 @@ services:
             retries: 10
 
     app:
+        # Releases set CV_BACKEND_IMAGE to the ARM64 image built by CI, pinned
+        # by digest (see deployment/release.sh). Without it, a manual
+        # `up -d --build app` builds from source under the original name.
+        image: ${CV_BACKEND_IMAGE:-cv-backend-prod-app}
         build:
             context: .
             dockerfile: Dockerfile
@@ -85,6 +89,13 @@ services:
             REFRESH_TOKEN_EXPIRY: 168h
             # Never auto-seed production
             SEED_ON_START: "false"
+        healthcheck:
+            # Migrations run on start, so give the first check time to pass.
+            test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1:8080/ready"]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+            start_period: 60s
         volumes:
             - ./logs:/app/logs
         networks:
